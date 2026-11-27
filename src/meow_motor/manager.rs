@@ -5,12 +5,13 @@
 //! disabled, then call [`MeowMotorManager::identify`] only from the shared owner's serialized
 //! integration path. The per-node SDO registry is intentionally not a cross-manager mutex.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use can_transport::CanBus;
 use canopen_sdo::{asynch::AsyncSdoError, SdoAbortCode, SdoError};
+use futures::{future::join_all, stream, StreamExt};
 use tokio::sync::{broadcast, watch, MutexGuard};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -34,12 +35,13 @@ use super::commands::{
     MeowMotorTarget, MeowProfileLimits,
 };
 use super::discovery::{identify_and_cache, run_discovery, run_liveness_monitor};
-use super::entry::{MotorEntry, OperationRegistry};
+use super::entry::{MotorEntry, OperationGuard, OperationRegistry};
 use super::events::MeowMotorEvent;
 use super::identity::MeowMotorModel;
 use super::listener::run_tpdo_listener;
 use super::pdo::{
     compressed_mit_rpdo1_recipe, device_tpdo1_recipe, device_tpdo2_recipe, mode_rpdo2_recipe,
+    MAX_SHARED_PDO_MOTORS,
 };
 use super::settings::{build_settings_update_plan, read_from_device, MeowMotorCanSettings};
 use super::types::{
@@ -50,6 +52,8 @@ use super::CompressedMitMapping;
 
 const SDO_WRITE_GAP: Duration = Duration::from_millis(2);
 const MODE_COMMAND_SDO_REWRITE_GAP: Duration = Duration::from_millis(5);
+// Bound simultaneous SDO request/response exchanges on the shared bus.
+const MAX_CONCURRENT_INITIALIZATIONS: usize = 8;
 
 /// 一次 clear error 最多触发几次。
 ///
@@ -127,6 +131,15 @@ impl Default for MeowMotorInitializeOptions {
     }
 }
 
+/// Per-motor settings for [`MeowMotorManager::initialize_many_with_shared_pdo`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MeowMotorSharedPdoNode {
+    pub node_id: u8,
+    pub compressed_mit_mapping: CompressedMitMapping,
+    /// Write `0x1016:01` to consume the heartbeat from the manager's `heartbeat_node_id`.
+    pub configure_consumer_heartbeat: bool,
+}
+
 pub struct MeowMotorManager {
     bus: Arc<dyn CanBus>,
     options: MeowMotorManagerOptions,
@@ -154,6 +167,27 @@ struct IdentityToken {
     product_code: u32,
     revision_number: u32,
     serial_number: u32,
+}
+
+/// Owns the node's exclusive operation across configuration, the batch barrier and feedback.
+struct PreparedInitialization {
+    entry: Arc<MotorEntry>,
+    token: IdentityToken,
+    _guard: OperationGuard,
+    peak_torque_nm: Option<f32>,
+    mit_kp_kd_factor: Option<f32>,
+}
+
+impl Drop for PreparedInitialization {
+    fn drop(&mut self) {
+        let mut inner = self.entry.inner.lock().unwrap();
+        if inner.lifecycle == MeowMotorLifecycle::Initializing && self.token.matches_entry(&inner) {
+            inner.lifecycle = MeowMotorLifecycle::Identified;
+            let live = inner.build_live_state(Instant::now());
+            drop(inner);
+            self.entry.publish(live);
+        }
+    }
 }
 
 /// 一次 clear error 触发之后的确认结果。
@@ -307,23 +341,151 @@ impl MeowMotorManager {
         })
     }
 
+    /// Initialize one motor with the given TPDO1 profile and consumer heartbeat enabled.
     pub async fn initialize(&self, node_id: u8, pdo_profile: PdoProfile) -> Result<()> {
         self.initialize_with_options(node_id, MeowMotorInitializeOptions::new(pdo_profile))
             .await
     }
 
-    /// Configures Device TPDO1/2 (and optional controller Host RPDO lanes), enters Operational,
-    /// waits for fresh valid feedback, and commits only when mode display is still Disabled.
+    /// Initialize one motor, optionally assigning a specific slot in an existing shared PDO.
     pub async fn initialize_with_options(
         &self,
         node_id: u8,
-        initialize_options: MeowMotorInitializeOptions,
+        options: MeowMotorInitializeOptions,
     ) -> Result<()> {
+        let prepared = self.prepare_initialization(node_id, options).await?;
+        self.finish_initialization(prepared).await
+    }
+
+    /// Configure up to eight motors concurrently in PreOperational. Once configuration
+    /// finishes for the whole batch, start the prepared motors and confirm their feedback.
+    /// Returns one result per distinct node ID in ascending order. Duplicate IDs are
+    /// rejected before any initialization frames are sent to those motors.
+    ///
+    /// ```
+    /// use hex_motor::cia402::PdoProfile;
+    /// # async fn example(manager: &hex_motor::meow_motor::MeowMotorManager) -> hex_motor::Result<()> {
+    /// let profile = PdoProfile::from_event_timer_ms(4)?;
+    /// for (_, result) in manager.initialize_many(&[1, 2], profile).await {
+    ///     result?;
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn initialize_many(
+        &self,
+        nodes: &[u8],
+        pdo_profile: PdoProfile,
+    ) -> Vec<(u8, Result<()>)> {
+        let options = MeowMotorInitializeOptions::new(pdo_profile);
+        self.initialize_batch(nodes.iter().map(|&id| (id, options)))
+            .await
+    }
+
+    /// Configure up to eight motors sharing one host's PDOs. Each motor's input position
+    /// sets its slot, including when another motor fails. Results follow the same ordering
+    /// and duplicate-ID rules as [`Self::initialize_many`].
+    /// An oversized group or a host node ID outside 1..=127 fails the entire group
+    /// before any initialization frames are sent.
+    pub async fn initialize_many_with_shared_pdo(
+        &self,
+        nodes: &[MeowMotorSharedPdoNode],
+        pdo_profile: PdoProfile,
+        host_node_id: u8,
+    ) -> Vec<(u8, Result<()>)> {
+        let group_error = if nodes.len() > usize::from(MAX_SHARED_PDO_MOTORS) {
+            Some(format!(
+                "shared PDO supports up to {MAX_SHARED_PDO_MOTORS} motors, got {}",
+                nodes.len()
+            ))
+        } else if !(1..=127).contains(&host_node_id) {
+            Some(format!("host node ID must be 1..=127, got {host_node_id}"))
+        } else {
+            None
+        };
+        if let Some(reason) = group_error {
+            let ids: BTreeSet<_> = nodes.iter().map(|node| node.node_id).collect();
+            return ids
+                .into_iter()
+                .map(|nid| {
+                    (
+                        nid,
+                        Err(Error::DeviceOperationRejected {
+                            nid,
+                            reason: reason.clone(),
+                        }),
+                    )
+                })
+                .collect();
+        }
+
+        let total_motors = nodes.len() as u8;
+        let requests = nodes.iter().enumerate().map(|(slot, node)| {
+            let options = MeowMotorInitializeOptions {
+                pdo_profile,
+                configure_consumer_heartbeat: node.configure_consumer_heartbeat,
+                shared_host_pdo: Some(SharedHostPdoConfig {
+                    host_node_id,
+                    motor_slot: slot as u8,
+                    total_motors,
+                    compressed_mit_mapping: node.compressed_mit_mapping,
+                }),
+            };
+            (node.node_id, options)
+        });
+        self.initialize_batch(requests).await
+    }
+
+    async fn initialize_batch(
+        &self,
+        targets: impl Iterator<Item = (u8, MeowMotorInitializeOptions)>,
+    ) -> Vec<(u8, Result<()>)> {
+        let mut requests = HashMap::new();
+        for (node_id, options) in targets {
+            requests
+                .entry(node_id)
+                .and_modify(|request| *request = None)
+                .or_insert(Some(options));
+        }
+
+        let prepared: Vec<_> = stream::iter(requests)
+            .map(|(node_id, request)| async move {
+                let result = match request {
+                    Some(options) => self.prepare_initialization(node_id, options).await,
+                    None => Err(Error::DeviceOperationRejected {
+                        nid: node_id,
+                        reason: "duplicate node ID in initialization batch".into(),
+                    }),
+                };
+                (node_id, result)
+            })
+            .buffer_unordered(MAX_CONCURRENT_INITIALIZATIONS)
+            .collect()
+            .await;
+        // Wait for every PreOperational configuration before enabling any motor's TPDO traffic.
+        let mut results = join_all(prepared.into_iter().map(|(node_id, prepared)| async move {
+            let result = match prepared {
+                Ok(prepared) => self.finish_initialization(prepared).await,
+                Err(error) => Err(error),
+            };
+            (node_id, result)
+        }))
+        .await;
+        results.sort_unstable_by_key(|(node_id, _)| *node_id);
+        results
+    }
+
+    async fn prepare_initialization(
+        &self,
+        node_id: u8,
+        initialize_options: MeowMotorInitializeOptions,
+    ) -> Result<PreparedInitialization> {
         let entry = self.require_exact_entry(node_id)?;
-        let _guard = self.operations.try_acquire(node_id, "initialize")?;
+        let guard = self.operations.try_acquire(node_id, "initialize")?;
         let token = self.identity_token(&entry)?;
         {
             let mut inner = entry.inner.lock().unwrap();
+            self.ensure_identity_token_inner(node_id, &inner, &token)?;
             if !matches!(
                 inner.lifecycle,
                 MeowMotorLifecycle::Identified | MeowMotorLifecycle::NeedsReinit { .. }
@@ -346,32 +508,19 @@ impl MeowMotorManager {
             entry.publish(live);
         }
 
-        let result = self
-            .run_initialize(&entry, &token, initialize_options)
-            .await;
-        if result.is_err() {
-            let live = {
-                let mut inner = entry.inner.lock().unwrap();
-                if self.identity_token_matches(&inner, &token) {
-                    inner.lifecycle = MeowMotorLifecycle::Identified;
-                }
-                inner.build_live_state(Instant::now())
-            };
-            entry.publish(live);
-        }
-        result
-    }
-
-    async fn run_initialize(
-        &self,
-        entry: &Arc<MotorEntry>,
-        token: &IdentityToken,
-        initialize_options: MeowMotorInitializeOptions,
-    ) -> Result<()> {
-        let node_id = entry.node_id;
+        let mut prepared = PreparedInitialization {
+            entry,
+            token,
+            _guard: guard,
+            peak_torque_nm: None,
+            mit_kp_kd_factor: None,
+        };
+        let entry = &prepared.entry;
+        let token = &prepared.token;
         self.verify_identity_on_wire(entry, token).await?;
         self.send_nmt_and_wait(
             entry,
+            token,
             NmtCommand::EnterPreOperational,
             NmtState::PreOperational,
         )
@@ -429,7 +578,7 @@ impl MeowMotorManager {
                 .await?;
         }
 
-        let peak_torque_nm = sdo::upload_f32(
+        prepared.peak_torque_nm = sdo::upload_f32(
             self.bus.as_ref(),
             node_id,
             0x4576,
@@ -438,7 +587,7 @@ impl MeowMotorManager {
         )
         .await
         .ok();
-        let mit_kp_kd_factor = sdo::upload_f32(
+        prepared.mit_kp_kd_factor = sdo::upload_f32(
             self.bus.as_ref(),
             node_id,
             0x4102,
@@ -448,46 +597,78 @@ impl MeowMotorManager {
         .await
         .ok();
         self.ensure_identity_token(entry, token)?;
+        Ok(prepared)
+    }
+
+    async fn finish_initialization(&self, prepared: PreparedInitialization) -> Result<()> {
+        let entry = &prepared.entry;
+        let token = &prepared.token;
+        let node_id = entry.node_id;
         {
-            let mut inner = entry.inner.lock().unwrap();
-            inner.peak_torque_nm = peak_torque_nm;
-            inner.mit_kp_kd_factor = mit_kp_kd_factor;
+            let inner = entry.inner.lock().unwrap();
+            self.ensure_identity_token_inner(node_id, &inner, token)?;
+            if !inner.online || inner.nmt_state != Some(NmtState::PreOperational) {
+                return Err(Error::DeviceOperationRejected {
+                    nid: node_id,
+                    reason: "node left Pre-Operational before initialization could finish".into(),
+                });
+            }
         }
 
-        self.send_nmt_and_wait(entry, NmtCommand::StartRemoteNode, NmtState::Operational)
-            .await?;
-        // Fence after Operational heartbeat confirmation, so Pre-Operational PDOs cannot
-        // satisfy initialization readiness.
-        let (tpdo1_baseline, tpdo2_baseline) = {
-            let inner = entry.inner.lock().unwrap();
-            (
-                inner.measurements.tpdo1_generation,
-                inner.measurements.tpdo2_generation,
+        let operational_revision = self
+            .send_nmt_and_wait(
+                entry,
+                token,
+                NmtCommand::StartRemoteNode,
+                NmtState::Operational,
             )
-        };
-        self.wait_for_initial_feedback(entry, token, tpdo1_baseline, tpdo2_baseline)
             .await?;
 
-        let live = {
-            let mut inner = entry.inner.lock().unwrap();
-            self.ensure_identity_token_inner(node_id, &inner, token)?;
-            if inner.nmt_state != Some(NmtState::Operational) {
-                return Err(Error::DeviceOperationRejected {
-                    nid: node_id,
-                    reason: "node left Operational before initialization commit".into(),
-                });
+        // Discovery records the generations at the Operational transition, so first PDOs
+        // that arrived while this future was waking already count.
+        let deadline = Instant::now() + self.options.mode_confirm_timeout;
+        let live = loop {
+            let notified = entry.notify.notified();
+            {
+                let mut inner = entry.inner.lock().unwrap();
+                self.ensure_identity_token_inner(node_id, &inner, token)?;
+                if inner.nmt_revision != operational_revision {
+                    return Err(Error::DeviceOperationRejected {
+                        nid: node_id,
+                        reason: "node left Operational before initialization commit".into(),
+                    });
+                }
+                let (tpdo1_baseline, tpdo2_baseline) = inner.nmt_tpdo_baseline;
+                if inner.measurements.tpdo1_generation != tpdo1_baseline
+                    && inner.measurements.tpdo2_generation != tpdo2_baseline
+                {
+                    match inner.logic {
+                        Some(MeowMotorLogic::Disabled) => {}
+                        Some(MeowMotorLogic::Error {
+                            mode_display,
+                            detailed_error,
+                        }) => {
+                            return Err(Error::DeviceOperationRejected {
+                                nid: node_id,
+                                reason: format!(
+                                    "initial feedback reports error mode=0x{mode_display:02X}, detail=0x{detailed_error:04X}"
+                                ),
+                            });
+                        }
+                        other => {
+                            return Err(Error::DeviceOperationRejected {
+                                nid: node_id,
+                                reason: format!("initial feedback is not Disabled: {other:?}"),
+                            });
+                        }
+                    }
+                    inner.peak_torque_nm = prepared.peak_torque_nm;
+                    inner.mit_kp_kd_factor = prepared.mit_kp_kd_factor;
+                    inner.lifecycle = MeowMotorLifecycle::Initialized;
+                    break inner.build_live_state(Instant::now());
+                }
             }
-            if inner.logic != Some(MeowMotorLogic::Disabled) {
-                return Err(Error::DeviceOperationRejected {
-                    nid: node_id,
-                    reason: format!(
-                        "initialization must finish Disabled, observed {:?}",
-                        inner.logic
-                    ),
-                });
-            }
-            inner.lifecycle = MeowMotorLifecycle::Initialized;
-            inner.build_live_state(Instant::now())
+            wait_notified(node_id, "initial TPDO1/TPDO2", deadline, notified).await?;
         };
         entry.publish(live);
         let _ = self.events.send(MeowMotorEvent::Initialized { node_id });
@@ -1085,9 +1266,10 @@ impl MeowMotorManager {
     async fn send_nmt_and_wait(
         &self,
         entry: &Arc<MotorEntry>,
+        token: &IdentityToken,
         command: NmtCommand,
         expected: NmtState,
-    ) -> Result<()> {
+    ) -> Result<u64> {
         let baseline = entry.inner.lock().unwrap().heartbeat_generation;
         self.bus
             .send(nmt::build_nmt_command(command, entry.node_id)?)
@@ -1097,53 +1279,12 @@ impl MeowMotorManager {
             let notified = entry.notify.notified();
             {
                 let inner = entry.inner.lock().unwrap();
+                self.ensure_identity_token_inner(entry.node_id, &inner, token)?;
                 if inner.heartbeat_generation != baseline && inner.nmt_state == Some(expected) {
-                    return Ok(());
+                    return Ok(inner.nmt_revision);
                 }
             }
             wait_notified(entry.node_id, "NMT confirmation", deadline, notified).await?;
-        }
-    }
-
-    async fn wait_for_initial_feedback(
-        &self,
-        entry: &Arc<MotorEntry>,
-        token: &IdentityToken,
-        tpdo1_baseline: u64,
-        tpdo2_baseline: u64,
-    ) -> Result<()> {
-        let deadline = Instant::now() + self.options.mode_confirm_timeout;
-        loop {
-            let notified = entry.notify.notified();
-            {
-                let inner = entry.inner.lock().unwrap();
-                self.ensure_identity_token_inner(entry.node_id, &inner, token)?;
-                if inner.measurements.tpdo1_generation != tpdo1_baseline
-                    && inner.measurements.tpdo2_generation != tpdo2_baseline
-                {
-                    match inner.logic {
-                        Some(MeowMotorLogic::Disabled) => return Ok(()),
-                        Some(MeowMotorLogic::Error {
-                            mode_display,
-                            detailed_error,
-                        }) => {
-                            return Err(Error::DeviceOperationRejected {
-                                nid: entry.node_id,
-                                reason: format!(
-                                    "initial feedback reports error mode=0x{mode_display:02X}, detail=0x{detailed_error:04X}"
-                                ),
-                            })
-                        }
-                        other => {
-                            return Err(Error::DeviceOperationRejected {
-                                nid: entry.node_id,
-                                reason: format!("initial feedback is not Disabled: {other:?}"),
-                            })
-                        }
-                    }
-                }
-            }
-            wait_notified(entry.node_id, "initial TPDO1/TPDO2", deadline, notified).await?;
         }
     }
 
@@ -1482,7 +1623,7 @@ impl MeowMotorManager {
         inner: &super::entry::MotorEntryInner,
         token: &IdentityToken,
     ) -> Result<()> {
-        if self.identity_token_matches(inner, token) {
+        if token.matches_entry(inner) {
             Ok(())
         } else {
             Err(Error::DeviceOperationRejected {
@@ -1490,19 +1631,6 @@ impl MeowMotorManager {
                 reason: "device session or exact identity changed during operation".into(),
             })
         }
-    }
-
-    fn identity_token_matches(
-        &self,
-        inner: &super::entry::MotorEntryInner,
-        token: &IdentityToken,
-    ) -> bool {
-        inner.session_epoch == token.session_epoch
-            && inner.model.is_some()
-            && inner
-                .identity
-                .as_ref()
-                .is_some_and(|identity| token.matches(identity))
     }
 
     fn ensure_operational_token(
@@ -1572,6 +1700,15 @@ impl Drop for MeowMotorManager {
 }
 
 impl IdentityToken {
+    fn matches_entry(&self, inner: &super::entry::MotorEntryInner) -> bool {
+        inner.session_epoch == self.session_epoch
+            && inner.model.is_some()
+            && inner
+                .identity
+                .as_ref()
+                .is_some_and(|identity| self.matches(identity))
+    }
+
     fn from_identity(session_epoch: u64, identity: &MotorIdentity) -> Self {
         Self {
             session_epoch,
@@ -1749,6 +1886,207 @@ async fn wait_notified(
 mod tests {
     use super::*;
     use crate::meow_motor::identity::{PRODUCT_CODE_4310, VENDOR_ID};
+    use can_transport::{CanCapabilities, CanFilter, CanFrame, CanIoError, CanRx};
+
+    // Record each node's first identity request, then fail that send when a permit is released.
+    struct GatedBus {
+        requests: std::sync::Mutex<Vec<u8>>,
+        release: tokio::sync::Semaphore,
+    }
+
+    struct EmptyRx;
+
+    #[async_trait::async_trait]
+    impl CanRx for EmptyRx {
+        async fn recv(&mut self) -> std::result::Result<CanFrame, CanIoError> {
+            std::future::pending().await
+        }
+
+        fn try_recv(&mut self) -> std::result::Result<Option<CanFrame>, CanIoError> {
+            Ok(None)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl CanBus for GatedBus {
+        async fn send(&self, frame: CanFrame) -> std::result::Result<(), CanIoError> {
+            let cob_id = frame.id().raw();
+            assert!((0x601..=0x67f).contains(&cob_id));
+            assert_eq!(&frame.data()[..4], &[0x40, 0x18, 0x10, 1]);
+            self.requests.lock().unwrap().push((cob_id - 0x600) as u8);
+            self.release.acquire().await.unwrap().forget();
+            Err(CanIoError::Disconnected)
+        }
+
+        async fn subscribe(&self, _: CanFilter) -> std::result::Result<Box<dyn CanRx>, CanIoError> {
+            Ok(Box::new(EmptyRx))
+        }
+
+        fn capabilities(&self) -> CanCapabilities {
+            CanCapabilities {
+                fd: true,
+                max_dlen: 64,
+            }
+        }
+    }
+
+    fn manager_with_identified_nodes(node_ids: &[u8]) -> (MeowMotorManager, Arc<GatedBus>) {
+        let bus = Arc::new(GatedBus {
+            requests: Default::default(),
+            release: tokio::sync::Semaphore::new(0),
+        });
+        let manager = MeowMotorManager::new(
+            bus.clone(),
+            MeowMotorManagerOptions {
+                auto_identify: false,
+                broadcast_heartbeat: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        for &node_id in node_ids {
+            let entry = manager.get_or_insert_entry(node_id);
+            let mut inner = entry.inner.lock().unwrap();
+            inner.identity = Some(MotorIdentity {
+                node_id,
+                vendor_id: VENDOR_ID,
+                product_code: PRODUCT_CODE_4310,
+                revision_number: 1,
+                serial_number: u32::from(node_id),
+                product_name: None,
+            });
+            inner.model = Some(MeowMotorModel::Model4310);
+            inner.online = true;
+            inner.last_heartbeat = Some(Instant::now());
+            inner.lifecycle = MeowMotorLifecycle::Identified;
+            inner.can_settings = MeowMotorCanSettingsStatus::Available(MeowMotorCanSettings {
+                node_id,
+                nominal_bitrate: 1_000_000,
+                data_bitrate: 5_000_000,
+                transmit_pdo_brs: true,
+            });
+        }
+
+        (manager, bus)
+    }
+
+    #[tokio::test]
+    async fn batch_replaces_completed_node_and_cancel_allows_retry_in_the_same_session() {
+        let node_ids: Vec<u8> = (1..=9).collect();
+        let (manager, bus) = manager_with_identified_nodes(&node_ids);
+        let profile = PdoProfile::from_event_timer_ms(4).unwrap();
+        let mut batch = Box::pin(manager.initialize_many(&node_ids, profile));
+        assert!(futures::poll!(&mut batch).is_pending());
+        assert_eq!(bus.requests.lock().unwrap().len(), 8);
+
+        // Complete one send while the other seven are pending. The ninth must start now.
+        bus.release.add_permits(1);
+        assert!(futures::poll!(&mut batch).is_pending());
+        let mut started = bus.requests.lock().unwrap().clone();
+        started.sort_unstable();
+        assert_eq!(started, node_ids);
+        let running: Vec<_> = manager
+            .list()
+            .into_iter()
+            .filter(|info| info.lifecycle == MeowMotorLifecycle::Initializing)
+            .map(|info| info.node_id)
+            .collect();
+        assert_eq!(running.len(), 8);
+        let retry_id = running[0];
+        assert!(matches!(
+            manager.initialize(retry_id, profile).await,
+            Err(Error::DeviceOperationRejected { nid, .. }) if nid == retry_id
+        ));
+
+        let rebooted_id = running[1];
+        manager
+            .entry(rebooted_id)
+            .unwrap()
+            .inner
+            .lock()
+            .unwrap()
+            .invalidate_session();
+        drop(batch);
+        for info in manager.list() {
+            let expected = if info.node_id == rebooted_id {
+                MeowMotorLifecycle::Unknown
+            } else {
+                MeowMotorLifecycle::Identified
+            };
+            assert_eq!(info.lifecycle, expected);
+        }
+
+        let options = MeowMotorInitializeOptions::new(profile);
+        let mut retry = Box::pin(manager.initialize_with_options(retry_id, options));
+        assert!(futures::poll!(&mut retry).is_pending());
+        assert_eq!(&bus.requests.lock().unwrap()[9..], &[retry_id]);
+        bus.release.add_permits(1);
+        assert!(matches!(retry.await, Err(Error::Sdo(_))));
+        assert_eq!(
+            manager.status(retry_id).unwrap().lifecycle,
+            MeowMotorLifecycle::Identified
+        );
+    }
+
+    fn shared_node(node_id: u8) -> MeowMotorSharedPdoNode {
+        MeowMotorSharedPdoNode {
+            node_id,
+            compressed_mit_mapping: CompressedMitMapping::default(),
+            configure_consumer_heartbeat: true,
+        }
+    }
+
+    #[tokio::test]
+    async fn duplicate_ids_never_transmit_and_other_nodes_proceed() {
+        let (manager, bus) = manager_with_identified_nodes(&[1, 3]);
+        let profile = PdoProfile::from_event_timer_ms(4).unwrap();
+        assert!(manager.initialize_many(&[], profile).await.is_empty());
+        let node_ids = [3, 1, 3, 99];
+        let shared = node_ids.map(shared_node);
+        bus.release.add_permits(2 * node_ids.len());
+        let plain_results = manager.initialize_many(&node_ids, profile).await;
+        let shared_results = manager
+            .initialize_many_with_shared_pdo(&shared, profile, 10)
+            .await;
+        for results in [plain_results, shared_results] {
+            assert!(matches!(
+                results.as_slice(),
+                [
+                    (1, Err(Error::Sdo(_))),
+                    (3, Err(Error::DeviceOperationRejected { .. })),
+                    (99, Err(Error::UnknownNode(99))),
+                ]
+            ));
+        }
+        assert_eq!(*bus.requests.lock().unwrap(), [1, 1]);
+    }
+
+    #[tokio::test]
+    async fn shared_pdo_group_preflights_host_and_eight_slot_limit() {
+        let node_ids = [1, 2, 3, 4, 5, 6, 7, 8, 9];
+        let (manager, bus) = manager_with_identified_nodes(&node_ids);
+        let profile = PdoProfile::from_event_timer_ms(4).unwrap();
+        let nodes = node_ids.map(shared_node);
+        bus.release.add_permits(32);
+        for (group, host) in [(&nodes[..], 10), (&nodes[..8], 0), (&nodes[..8], 128)] {
+            let results = manager
+                .initialize_many_with_shared_pdo(group, profile, host)
+                .await;
+            assert_eq!(results.len(), group.len());
+            assert!(results.iter().all(|(_, result)| result.is_err()));
+            assert!(bus.requests.lock().unwrap().is_empty());
+        }
+        let results = manager
+            .initialize_many_with_shared_pdo(&nodes[..8], profile, 10)
+            .await;
+        assert_eq!(results.len(), 8);
+        assert!(results
+            .iter()
+            .all(|(_, result)| matches!(result, Err(Error::Sdo(_)))));
+        let mut started = bus.requests.lock().unwrap().clone();
+        started.sort_unstable();
+        assert_eq!(started, node_ids[..8]);
+    }
 
     #[test]
     fn default_initialization_is_gui_safe_and_high_rate() {

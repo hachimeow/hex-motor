@@ -7,6 +7,9 @@ use crate::canopen::tpdo_config::{TpdoCommParams, TpdoEntry, TpdoRecipe};
 use crate::cia402::PdoProfile;
 use crate::error::{Error, Result};
 
+// A 64-byte Host TPDO1 carries one 8-byte compressed MIT lane per motor.
+pub(super) const MAX_SHARED_PDO_MOTORS: u8 = 8;
+
 const TPDO1_ENTRIES: [TpdoEntry; 3] = [
     TpdoEntry {
         index: 0x4564,
@@ -85,9 +88,9 @@ fn validate_node_id(node_id: u8, role: &'static str) -> Result<()> {
 }
 
 fn validate_slot(slot: u8, total: u8) -> Result<()> {
-    if total == 0 || total > 8 {
+    if total == 0 || total > MAX_SHARED_PDO_MOTORS {
         return Err(Error::Internal(format!(
-            "shared PDO slot count must be 1..=8, got {total}"
+            "shared PDO slot count must be 1..={MAX_SHARED_PDO_MOTORS}, got {total}"
         )));
     }
     if slot >= total {
